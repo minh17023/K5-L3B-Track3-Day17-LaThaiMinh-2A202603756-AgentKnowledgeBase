@@ -86,8 +86,23 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {k}: {v}" for k, v in TOPICS.items())
+    prompt = (
+        f"Allowed topics:\n{topic_list}\n\n"
+        f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page.get('section', '')}\n\n"
+        f"Markdown:\n{page['markdown'][:6000]}"
+    )
+    raw = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=1024)
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+    topics = [t for t in (data.get("topics") or []) if t in TOPICS][:3]
+    if not topics:
+        is_ex = page.get("section") == "examples" or page["slug"].startswith("examples")
+        topics = ["examples"] if is_ex else ["getting-started"]
+    facts = [str(f).strip() for f in (data.get("facts") or []) if str(f).strip()][:10]
+    summary = str(data.get("summary") or page["title"]).strip()
+    return {"summary": summary, "topics": topics, "facts": facts}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
@@ -115,8 +130,25 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    ordered = sorted(pages, key=lambda p: p["slug"])
+    shingle_map = {p["slug"]: shingles(p["markdown"]) for p in ordered}
+    dup: dict[str, str] = {}
+    for i, a in enumerate(ordered):
+        if a["slug"] in dup:
+            continue
+        sa = shingle_map[a["slug"]]
+        if not sa:
+            continue
+        for b in ordered[i + 1:]:
+            if b["slug"] in dup or a.get("section") == b.get("section"):
+                continue
+            sb = shingle_map[b["slug"]]
+            if not sb:
+                continue
+            inter = len(sa & sb)
+            if inter and inter / len(sa | sb) >= threshold:
+                dup[b["slug"]] = a["slug"]
+    return dup
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +159,24 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    def fmt(items: list[tuple[str, str]]) -> str:
+        by_slug: dict[str, list[str]] = defaultdict(list)
+        for slug, fact in items:
+            by_slug[slug].append(fact)
+        lines: list[str] = []
+        for slug, facts in by_slug.items():
+            lines.append(f"[{slug}]")
+            lines.extend(f"- {f} [{slug}]" for f in facts)
+        return "\n".join(lines) or "(none)"
+
+    dup_lines = "\n".join(f"- {d} (near-duplicate of {c})" for d, c in duplicates) or "(none)"
+    prompt = (
+        f"Topic: {topic} — {TOPICS.get(topic, topic)}\n\n"
+        f"Member page facts:\n{fmt(member_facts)}\n\n"
+        f"Related facts from other pages:\n{fmt(related_facts)}\n\n"
+        f"Near-duplicates excluded:\n{dup_lines}"
+    )
+    return llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=2048).strip()
 
 
 def build(limit: int | None = None) -> dict:

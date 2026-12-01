@@ -44,8 +44,27 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    q_low = question.lower()
+    matched: list[tuple[int, str]] = []
+    for n, d in g.nodes(data=True):
+        if d.get("type") in ("Page", "Section", "Object"):
+            continue
+        lbl = canon(d.get("label", ""))
+        if not lbl or (" " not in lbl and len(lbl) < 4):
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(lbl)}(?![a-z0-9_])", q_low):
+            matched.append((len(lbl), n))
+    matched.sort(key=lambda x: (-x[0], x[1]))
+    out = [n for _, n in matched]
+    seen = set(out)
+    for hit in get_retriever().search(question, k=k_pages * 3):
+        pnode = f"page:{hit['slug']}"
+        if pnode in g and pnode not in seen:
+            out.append(pnode)
+            seen.add(pnode)
+            if sum(1 for x in out if x.startswith("page:")) >= k_pages:
+                break
+    return out
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +74,28 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seed_set = {s for s in start if s in g}
+    visited: set[str] = set(seed_set)
+    edges: list[tuple] = []
+    seen_edges: set[tuple] = set()
+    queue = deque((s, 0) for s in start if s in g)
+    while queue:
+        u, depth = queue.popleft()
+        if depth >= hops:
+            continue
+        if u not in seed_set and g.degree(u) > HUB_DEGREE:
+            continue
+        for src, dst, key, data in list(g.out_edges(u, keys=True, data=True)) + list(g.in_edges(u, keys=True, data=True)):
+            if data.get("relation") in SKIP_RELATIONS:
+                continue
+            if (src, dst, key) not in seen_edges:
+                seen_edges.add((src, dst, key))
+                edges.append((src, dst, data))
+            nbr = dst if src == u else src
+            if nbr not in visited:
+                visited.add(nbr)
+                queue.append((nbr, depth + 1))
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +116,48 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    q_toks = set(tokenize(question))
+    cand = [
+        (u, v, d) for u, v, d in edges
+        if d.get("layer") == "llm" or d.get("relation") in ("RELATED", "LINKS_TO", "MENTIONS")
+    ]
+    cand.sort(key=lambda e: -_edge_score(e[2], q_toks, g, e[0], e[1]))
+    kept = cand[:MAX_FACTS]
+
+    fact_lines: list[str] = []
+    page_counts: dict[str, int] = {}
+    for u, v, d in kept:
+        src = d.get("source", "")
+        ev = f' "{d["evidence"]}"' if d.get("layer") == "llm" and d.get("evidence") else ""
+        fact_lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}   [{src}]{ev}")
+        if src and f"page:{src}" in nodes:
+            page_counts[src] = page_counts.get(src, 0) + 1
+        for end in (u, v):
+            if end.startswith("page:") and end in nodes:
+                slug = end[5:]
+                page_counts[slug] = page_counts.get(slug, 0) + 1
+
+    reached_slugs = sorted({n[5:] for n in nodes if n.startswith("page:")},
+                           key=lambda s: (-page_counts.get(s, 0), s))
+    used_pages = reached_slugs[:MAX_PAGES]
+
+    ret = get_retriever()
+    top_hits = ret.search(question, k=40)
+    best_by_slug: dict[str, dict] = {}
+    for hit in top_hits:
+        best_by_slug.setdefault(hit["slug"], hit)
+    passages: list[str] = []
+    for slug in used_pages:
+        chunk = best_by_slug.get(slug) or next((c for c in ret.chunks if c["slug"] == slug), None)
+        if chunk:
+            passages.append(f"[{slug}] {chunk['text']}")
+
+    parts: list[str] = []
+    if fact_lines:
+        parts.append("Graph facts:\n" + "\n".join(fact_lines))
+    if passages:
+        parts.append("Passages:\n" + "\n\n".join(passages))
+    return "\n\n".join(parts), used_pages
 
 
 # --------------------------------------------------------------------------- answer
